@@ -1,54 +1,24 @@
 """
-Craft Connect — Home Page
-==========================
+Craft Connect home page.
 
-Landing page for the Craft Connect application.
-Shows information about Swecha, traditional crafts, and a call-to-action
-button that navigates users to the craft upload page.
-
-This is the entry point for ``streamlit run Home.py``.
+Run from this directory with ``streamlit run home.py``.
 """
 
 import streamlit as st
+
 from utils import display_header
 
-# ──────────────────────────────────────────────────────────────────────────────
-# Page Configuration
-# ──────────────────────────────────────────────────────────────────────────────
-st.set_page_config(
-    page_title="Craft Connect | Home",
-    page_icon="✨",
-    layout="wide",
-)
-
-# ──────────────────────────────────────────────────────────────────────────────
-# Session State Initialisation
-# ──────────────────────────────────────────────────────────────────────────────
-# ``authenticated`` controls whether the user sees login forms or upload forms
-# throughout the app. Defaults to False on first visit.
-if "authenticated" not in st.session_state:
-    st.session_state.authenticated = False
-
-# ──────────────────────────────────────────────────────────────────────────────
-# Page Layout
-# ──────────────────────────────────────────────────────────────────────────────
+st.set_page_config(page_title="Craft Connect | Home", page_icon="✨", layout="wide")
 display_header()
 
-# Hero section
-st.markdown(
-    "<h1 style='text-align: center; margin-top: 2rem;'>Craft Connect</h1>",
-    unsafe_allow_html=True,
-)
-st.markdown(
-    "<p style='text-align: center; font-size: 1.2rem; margin-bottom: 3rem;'>"
-    "Preserving Traditional Crafts &amp; Cultural Heritage</p>",
-    unsafe_allow_html=True,
-)
-
-st.markdown("---")
+# ── Hero ──
+st.title("Craft Connect", text_alignment="center")
+st.markdown("Preserving Traditional Crafts & Cultural Heritage", text_alignment="center")
+st.divider()
 
 # ── About Swecha ──
-st.markdown("""
+st.markdown(
+    """
 <div style='text-align: center; max-width: 900px; margin: 0 auto 3rem;'>
     <h2 style='margin-bottom: 1.5rem;'>About Swecha</h2>
     <p style='font-size: 1.05rem; line-height: 1.9; margin-bottom: 1.5rem;'>
@@ -62,12 +32,15 @@ st.markdown("""
         in accessible digital formats.
     </p>
 </div>
-""", unsafe_allow_html=True)
+""",
+    unsafe_allow_html=True,
+)
 
-st.markdown("---")
+st.divider()
 
 # ── Our Tradition ──
-st.markdown("""
+st.markdown(
+    """
 <div style='text-align: center; max-width: 900px; margin: 0 auto 3rem;'>
     <h2 style='margin-bottom: 1.5rem;'>Our Tradition</h2>
     <p style='font-size: 1.05rem; line-height: 1.9; margin-bottom: 1.5rem;'>
@@ -79,12 +52,15 @@ st.markdown("""
         for future generations.
     </p>
 </div>
-""", unsafe_allow_html=True)
+""",
+    unsafe_allow_html=True,
+)
 
-st.markdown("---")
+st.divider()
 
 # ── Call to Action ──
-st.markdown("""
+st.markdown(
+    """
 <div style='text-align: center; max-width: 900px; margin: 0 auto 2rem;'>
     <h3>Join Us in Preserving Our Heritage</h3>
     <p style='font-size: 1.05rem; line-height: 1.9;'>
@@ -92,10 +68,14 @@ st.markdown("""
         Every contribution helps preserve our cultural heritage for future generations.
     </p>
 </div>
-""", unsafe_allow_html=True)
+""",
+    unsafe_allow_html=True,
+)
 
-# Centred "Share Your Craft" button → navigates to the upload page
-col1, col2, col3 = st.columns([1, 2, 1])
-with col2:
-    if st.button("Share Your Craft", type="primary", use_container_width=True):
+_, col_share, col_gallery, _ = st.columns([1, 1, 1, 1])
+with col_share:
+    if st.button("Share Your Craft", type="primary", width="stretch"):
         st.switch_page("pages/1_Share_Craft.py")
+with col_gallery:
+    if st.button("View Gallery", width="stretch"):
+        st.switch_page("pages/2_Community_Gallery.py")

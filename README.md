@@ -1,119 +1,107 @@
 # Craft Connect
 
-**Preserving Traditional Crafts & Cultural Heritage**
+Craft Connect is a web app for documenting traditional crafts. People sign up with their phone number, upload photos and videos of a craft, and browse what others have shared. It was developed in collaboration with [Swecha](https://swecha.org/), and all content is stored in the Swecha Corpus.
 
-Craft Connect is a web application developed in collaboration with [Swecha](https://swecha.org/) to document and preserve traditional crafts for future generations.
+**Live app:** [craft-connect.streamlit.app](https://craft-connect.streamlit.app/)
 
----
+## Features
 
-## Architecture
+- Sign up with a phone OTP, sign in with phone number and password
+- Upload images and videos up to 1 GB, sent in small parts
+- Choose a category, language and usage rights for each craft
+- Browse the community gallery in a three-column grid
+
+## How it works
 
 ```
-┌──────────────────┐      ┌──────────────────────┐      ┌───────────────────────────┐
-│  Streamlit       │      │  FastAPI Backend      │      │  Swecha Corpus API        │
-│  Frontend        │─────▶│  (proxy server)       │─────▶│  api.corpus.swecha.org    │
-│  Port 8501       │ HTTP │  Port 8000            │ HTTP │                           │
-└──────────────────┘      └──────────────────────┘      └───────────────────────────┘
+Streamlit frontend  ──▶  FastAPI backend  ──▶  Swecha Corpus API
+    port 8501               port 8000           api.corpus.swecha.org
 ```
 
-| Component | Tech | Purpose |
-|-----------|------|---------|
-| **Frontend** | Streamlit (Python) | UI — Home, Share Craft, Community Gallery |
-| **Backend** | FastAPI + Uvicorn | Proxy API — auth, uploads, fetching records |
-| **External API** | Swecha Corpus API | Data store — users, records, categories |
-
----
-
-## Project Structure
+The frontend never talks to the Corpus API directly. The backend handles its authentication, chunked uploads and error responses.
 
 ```
 craft-connect/
 ├── backend/
-│   ├── .env                     # Environment variables (API base URL)
-│   ├── main.py                  # FastAPI app — endpoints & middleware
-│   ├── requirements.txt         # Python dependencies
-│   ├── start.bat / start.sh     # Startup scripts (Windows / Linux)
-│   └── services/
-│       ├── __init__.py
-│       └── corpus_service.py    # All Corpus API communication logic
-│
-└── frontend/
-    ├── .streamlit/
-    │   ├── config.toml          # Streamlit config (upload limits)
-    │   └── secrets.toml         # Backend URL (override for deployment)
-    ├── Home.py                  # Landing page
-    ├── utils.py                 # Shared UI components (header, sign-out)
-    ├── requirements.txt         # Python dependencies
-    └── pages/
-        ├── 1_Share_Craft.py     # Auth + upload form
-        └── _Community_Gallery.py # Gallery grid view
+│   ├── main.py                     # API routes
+│   ├── services/corpus_service.py  # Swecha Corpus API client
+│   ├── tests/
+│   └── start.sh / start.bat        # Start scripts
+├── frontend/
+│   ├── home.py                     # Entry point
+│   ├── pages/                      # Share Craft, Community Gallery
+│   ├── utils.py                    # Shared helpers
+│   └── tests/
+├── pyproject.toml                  # Ruff settings
+└── requirements-dev.txt            # Everything needed for development
 ```
 
----
+## Run it locally
 
-## Getting Started
-
-### Prerequisites
-- Python 3.10+
-- pip
-
-### 1. Set up the backend
+You need Python 3.10 or newer.
 
 ```bash
-cd backend
-
-# Create virtual environment (first time only)
+git clone https://github.com/Umarfaaruk/craft-connect.git
+cd craft-connect
 python -m venv venv
-
-# Activate it
-# Windows:
-venv\Scripts\activate
-# Linux/Mac:
-source venv/bin/activate
-
-# Install dependencies
-pip install -r requirements.txt
-
-# Start the server
-uvicorn main:app --reload --host 127.0.0.1 --port 8000
+source venv/bin/activate          # Windows: venv\Scripts\activate
+pip install -r backend/requirements.txt -r frontend/requirements.txt
 ```
 
-### 2. Set up the frontend
+Start the backend:
+
+```bash
+./backend/start.sh                # Windows: backend\start.bat
+```
+
+In a second terminal, with the virtual environment active, start the frontend:
 
 ```bash
 cd frontend
-
-# Install dependencies (in the same or a separate venv)
-pip install -r requirements.txt
-
-# Start Streamlit
-streamlit run Home.py
+streamlit run home.py
 ```
 
-### 3. Open the app
-
-Visit **[Craft Connect](https://craft-connect.streamlit.app/)** in your browser.
-
----
+The app opens at http://localhost:8501. The API docs are at http://localhost:8000/docs.
 
 ## Configuration
 
-| Variable | File | Default | Description |
-|----------|------|---------|-------------|
-| `SWECHA_API_BASE_URL` | `backend/.env` | `https://api.corpus.swecha.org` | Base URL of the Corpus API |
-| `BACKEND_URL` | `frontend/.streamlit/secrets.toml` | `http://127.0.0.1:8000` | URL of the FastAPI backend |
+Every setting is optional for local development.
 
----
+| Variable | Where | Default |
+|----------|-------|---------|
+| `BACKEND_URL` | `frontend/.streamlit/secrets.toml` or environment | `http://127.0.0.1:8000` |
+| `SWECHA_API_BASE_URL` | `backend/.env` | `https://api.corpus.swecha.org` |
+| `SWECHA_CATEGORIES_URL` | `backend/.env` | `<base URL>/api/v1/categories/` |
+| `CORS_ORIGINS` | `backend/.env` | none (comma-separated list) |
 
-## Features
+Copy `backend/.env.example` and `frontend/.streamlit/secrets.toml.example` to get started.
 
-- **User Authentication** — Sign in / sign up via phone number and password
-- **Craft Upload** — Upload images and videos (up to 1 GB) with descriptions
-- **Community Gallery** — Browse all shared crafts in a responsive 3-column grid
-- **Category Support** — Crafts are categorised using the Corpus API's category system
+## Deployment
 
----
+The two parts are deployed separately:
 
-## License
+1. **Backend:** host `backend/` on any Python host and start it with `uvicorn main:app --host 0.0.0.0 --port $PORT`.
+2. **Frontend:** on Streamlit Community Cloud, set the main file to `frontend/home.py` and add `BACKEND_URL` with the backend's public URL under **Settings > Secrets**.
 
-This project is developed as part of the Swecha initiative for preserving cultural heritage.
+## API
+
+| Method | Path | Purpose |
+|--------|------|---------|
+| `GET` | `/health` | Check that the server is running |
+| `POST` | `/token` | Sign in |
+| `POST` | `/auth/signup/send-otp` | Send a signup OTP |
+| `POST` | `/auth/signup/verify-otp` | Verify the OTP and create the account |
+| `GET` | `/categories` | List categories |
+| `GET` | `/crafts` | List crafts |
+| `POST` | `/crafts` | Upload a craft (sign-in required) |
+
+## Development
+
+```bash
+pip install -r requirements-dev.txt
+ruff check . && ruff format --check .
+(cd backend && python -m pytest)
+(cd frontend && python -m pytest)
+```
+
+The tests use fakes, so they never contact the Corpus API. GitHub Actions runs the same checks on every pull request.
