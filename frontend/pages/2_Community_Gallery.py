@@ -19,7 +19,7 @@ MEDIA_TYPES = {"Photos": "image", "Videos": "video"}
 
 def get(path: str, **params) -> requests.Response:
     return requests.get(
-        f"{get_backend_url()}{path}", params=params, headers=auth_headers(), timeout=45
+        f"{get_backend_url()}{path}", params=params, headers=auth_headers(), timeout=90
     )
 
 

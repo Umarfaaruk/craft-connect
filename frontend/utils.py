@@ -42,7 +42,7 @@ def sign_out() -> None:
 def _fetch_list(backend_url: str, path: str, token: str) -> list[dict]:
     """Fetch a reference list. Failures raise, so they are never cached."""
     response = requests.get(
-        f"{backend_url}{path}", headers={"Authorization": f"Bearer {token}"}, timeout=45
+        f"{backend_url}{path}", headers={"Authorization": f"Bearer {token}"}, timeout=90
     )
     response.raise_for_status()
     return response.json()

@@ -15,7 +15,7 @@ from utils import (
 )
 
 MAX_FILE_SIZE_BYTES = 1024**3  # 1 GB
-REQUEST_TIMEOUT = 45
+REQUEST_TIMEOUT = 90  # a sleeping free-tier backend takes about a minute to wake
 UPLOAD_TIMEOUT = 60 * 60  # the backend forwards large files in many small parts
 MIN_PASSWORD_LENGTH = 8
 

@@ -80,7 +80,7 @@ Copy `backend/.env.example` and `frontend/.streamlit/secrets.toml.example` to ge
 
 The two parts are deployed separately:
 
-1. **Backend:** host `backend/` on any Python host and start it with `uvicorn main:app --host 0.0.0.0 --port $PORT`.
+1. **Backend:** a Render web service with root directory `backend`, started with `uvicorn main:app --host 0.0.0.0 --port $PORT`. Auto-deploy is off, so deploy it by hand after merging backend changes.
 2. **Frontend:** on Streamlit Community Cloud, set the main file to `frontend/home.py` and add `BACKEND_URL` with the backend's public URL under **Settings > Secrets**.
 
 ## API
