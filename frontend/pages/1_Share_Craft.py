@@ -1,302 +1,248 @@
-"""
-Craft Connect — Share Your Craft Page
-=======================================
+"""Share a craft: sign in or sign up, then upload an image or video."""
 
-This page handles two flows:
-
-1. **Authentication** — If the user is not logged in, show a tabbed
-   Sign In / Sign Up form. On successful auth the page reloads and
-   switches to the upload form.
-
-2. **Upload** — If authenticated, show a form to upload an image/video
-   with a description. On publish, the craft is sent to the backend
-   which proxies it to the Swecha Corpus API.
-
-Supported file types: PNG, JPG, JPEG, MP4, MOV, AVI
-Maximum file size: 1 GB
-"""
-
-# ──────────────────────────────────────────────────────────────────────────────
-# Imports
-# ──────────────────────────────────────────────────────────────────────────────
-import time
-import sys
-import os
-
-import streamlit as st
 import requests
+import streamlit as st
+from requests_toolbelt import MultipartEncoder
 
-# Ensure the parent directory is on the path so we can import utils
-sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-from utils import display_header
+from utils import (
+    auth_headers,
+    display_header,
+    error_message,
+    expire_session,
+    fetch_categories,
+    fetch_languages,
+    get_backend_url,
+)
 
-# ──────────────────────────────────────────────────────────────────────────────
-# Configuration
-# ──────────────────────────────────────────────────────────────────────────────
-st.set_page_config(layout="wide", page_title="Share Your Craft")
+MAX_FILE_SIZE_BYTES = 1024**3  # 1 GB
+REQUEST_TIMEOUT = 90  # a sleeping free-tier backend takes about a minute to wake
+UPLOAD_TIMEOUT = 60 * 60  # the backend forwards large files in many small parts
+MIN_PASSWORD_LENGTH = 8
 
-# Backend URL — can be overridden in .streamlit/secrets.toml for deployment
-BACKEND_URL = st.secrets.get("BACKEND_URL", "http://127.0.0.1:8000")
+# Limits set by the Corpus API
+TITLE_LENGTH = (8, 200)
+DESCRIPTION_LENGTH = (16, 1000)
 
-# File size limit (1 GB in bytes)
-MAX_FILE_SIZE_BYTES = 1_073_741_824
-
-display_header()
-
-
-# ══════════════════════════════════════════════════════════════════════════════
-#  AUTHENTICATION FORM
-# ══════════════════════════════════════════════════════════════════════════════
-
-def show_auth_form():
-    """
-    Display a centred login / registration form with tabs.
-
-    On successful authentication the user's ``access_token`` is stored
-    in ``st.session_state`` and the page is reloaded so ``show_uploader``
-    takes over.
-    """
-    # Centre the form using column spacing
-    _, col_form, _ = st.columns([2, 1.5, 2])
-
-    with col_form:
-        tab_login, tab_register = st.tabs(["Sign In", "Sign Up"])
-
-        # ── Sign In Tab ──
-        with tab_login:
-            st.markdown(
-                "<h3 style='text-align: center; margin-bottom: 1rem;'>Sign In</h3>",
-                unsafe_allow_html=True,
-            )
-            with st.form("login_form", clear_on_submit=False):
-                username = st.text_input("Phone Number", placeholder="Enter phone number")
-                password = st.text_input("Password", type="password", placeholder="Enter password")
-                submitted = st.form_submit_button("Sign In", type="primary", use_container_width=True)
-
-                if submitted:
-                    if not username or not password:
-                        st.error("Please enter both phone number and password.")
-                    else:
-                        _attempt_login(username, password)
-
-        # ── Sign Up Tab ──
-        with tab_register:
-            st.markdown(
-                "<h3 style='text-align: center; margin-bottom: 1rem;'>Sign Up</h3>",
-                unsafe_allow_html=True,
-            )
-            with st.form("register_form", clear_on_submit=False):
-                reg_username = st.text_input("Phone Number", placeholder="Enter phone number", key="reg_username")
-                reg_password = st.text_input("Password", type="password", placeholder="Enter password", key="reg_password")
-                reg_email    = st.text_input("Email (Optional)", placeholder="Enter email address", key="reg_email")
-                submitted    = st.form_submit_button("Sign Up", type="primary", use_container_width=True)
-
-                if submitted:
-                    if not reg_username or not reg_password:
-                        st.error("Please enter both phone number and password.")
-                    else:
-                        _attempt_register(reg_username, reg_password, reg_email)
+RELEASE_RIGHTS = {
+    "I made this": "creator",
+    "Someone else made this, and I have permission": "others",
+    "I downloaded this, or I am not sure": "downloaded",
+}
 
 
-def _attempt_login(username: str, password: str) -> None:
-    """Send login credentials to the backend and store the token on success."""
+def post(path: str, **kwargs) -> requests.Response | None:
+    """POST to the backend, showing an error and returning None if it is unreachable."""
     try:
-        response = requests.post(
-            f"{BACKEND_URL}/token",
-            data={"username": username, "password": password},
-            timeout=15,
-        )
-        if response.status_code == 200:
-            token_data = response.json()
-            st.session_state["access_token"] = token_data.get("access_token")
-            st.session_state["authenticated"] = True
-            st.success("Login Successful!")
-            time.sleep(1)
-            st.rerun()
-        else:
-            st.error("Login failed. Please check your credentials.")
-
-    except requests.exceptions.ConnectionError:
-        st.error("Connection failed. Is the backend server running?")
-    except Exception as exc:
-        st.error(f"An error occurred: {exc}")
-
-
-def _attempt_register(username: str, password: str, email: str) -> None:
-    """Send registration data to the backend and store the token on success."""
-    try:
-        reg_data = {"username": username, "password": password}
-        if email and email.strip():
-            reg_data["email"] = email
-
-        response = requests.post(
-            f"{BACKEND_URL}/auth/register",
-            data=reg_data,
-            timeout=15,
-        )
-        if response.status_code == 200:
-            token_data = response.json()
-            st.session_state["access_token"] = token_data.get("access_token")
-            st.session_state["authenticated"] = True
-            st.success("Registration Successful! You are now logged in.")
-            time.sleep(1)
-            st.rerun()
-        else:
-            error_detail = "Registration failed. Please try again."
-            try:
-                error_data = response.json()
-                if "detail" in error_data:
-                    error_detail = error_data["detail"]
-            except Exception:
-                pass
-            st.error(error_detail)
-
-    except requests.exceptions.ConnectionError:
-        st.error("Connection failed. Is the backend server running?")
-    except Exception as exc:
-        st.error(f"An error occurred: {exc}")
-
-
-# ══════════════════════════════════════════════════════════════════════════════
-#  UPLOAD FORM
-# ══════════════════════════════════════════════════════════════════════════════
-
-def show_uploader():
-    """
-    Display the craft upload form (shown only when authenticated).
-
-    Workflow:
-        1. User selects a file (image or video, max 1 GB).
-        2. User provides a description.
-        3. On "Publish to Gallery" click:
-           a. Validate inputs and file size.
-           b. Fetch the first available category from backend.
-           c. POST the craft to ``/crafts`` with bearer auth.
-           d. Redirect to Community Gallery on success.
-    """
-    st.markdown("<h1 style='text-align: center;'>Share Your Craft</h1>", unsafe_allow_html=True)
-    st.markdown("---")
-
-    # ── File Upload ──
-    uploaded_file = st.file_uploader(
-        "Upload your file",
-        type=["png", "jpg", "jpeg", "mp4", "mov", "avi"],
-        help="Supported: PNG, JPG, JPEG, MP4, MOV, AVI — Maximum size: 1 GB",
-    )
-
-    # ── Description ──
-    description = st.text_area(
-        "Description",
-        height=100,
-        help="Describe your craft. This will be shown as the title and description in the gallery.",
-    )
-
-    # Default values for optional Corpus API fields
-    language = "NA"             # Could be extended to a language selector
-    release_rights = "NA"       # Could be "creator", "others", "downloaded"
-
-    st.markdown("---")
-
-    # ── Publish Button ──
-    _, col_btn, _ = st.columns([1, 2, 1])
-    with col_btn:
-        if st.button("Publish to Gallery", type="primary", use_container_width=True):
-            _handle_publish(uploaded_file, description, language, release_rights)
-
-
-def _handle_publish(uploaded_file, description: str, language: str, release_rights: str) -> None:
-    """Validate inputs, upload the file, and handle the response."""
-
-    # ── Validation ──
-    if not uploaded_file or not description.strip():
-        st.warning("Please fill out all fields.")
-        return
-
-    if "access_token" not in st.session_state:
-        st.error("Your session has expired. Please log in again.")
-        return
-
-    if uploaded_file.size > MAX_FILE_SIZE_BYTES:
-        size_mb = uploaded_file.size / (1024 * 1024)
-        st.error(f"File size ({size_mb:.1f} MB) exceeds the 1 GB limit. Please upload a smaller file.")
-        return
-
-    # ── Upload ──
-    with st.spinner("Publishing your craft..."):
-        try:
-            auth_header = {"Authorization": f"Bearer {st.session_state['access_token']}"}
-
-            # Auto-select the first available category (if any)
-            category_id = _fetch_default_category()
-
-            payload = {
-                "title": description,
-                "description": description,
-                "language": language,
-                "release_rights": release_rights,
-            }
-            if category_id:
-                payload["category_id"] = category_id
-
-            uploaded_file.seek(0)
-            files = {"file": (uploaded_file.name, uploaded_file.getvalue(), uploaded_file.type)}
-
-            response = requests.post(
-                f"{BACKEND_URL}/crafts",
-                data=payload,
-                files=files,
-                headers=auth_header,
-                timeout=120,
-            )
-
-            if response.status_code == 200:
-                st.success("Published successfully! 🎉")
-                time.sleep(1)
-                st.switch_page("pages/_Community_Gallery.py")
-            else:
-                error_msg = "Upload failed."
-                try:
-                    error_data = response.json()
-                    if "detail" in error_data:
-                        error_msg = error_data["detail"]
-                except Exception:
-                    error_msg = response.text or f"Server returned status {response.status_code}"
-                st.error(f"Upload failed: {error_msg}")
-
-        except requests.exceptions.ConnectionError:
-            st.error("Connection failed. Please check if the backend server is running.")
-        except requests.exceptions.Timeout:
-            st.error("Upload timed out. The file might be too large or the server is slow. Try again.")
-        except Exception as exc:
-            st.error(f"An error occurred: {exc}")
-
-
-def _fetch_default_category() -> str | None:
-    """
-    Fetch the first available category ID from the backend.
-
-    Returns None if categories can't be fetched (the backend will
-    return a validation error, but the upload won't crash).
-    """
-    try:
-        resp = requests.get(f"{BACKEND_URL}/categories", timeout=4)
-        if resp.status_code == 200:
-            cat_list = resp.json()
-            if isinstance(cat_list, list) and cat_list:
-                first = cat_list[0]
-                return first.get("id") or first.get("uuid") or first.get("_id")
-    except Exception:
-        pass
+        return requests.post(f"{get_backend_url()}{path}", **{"timeout": REQUEST_TIMEOUT, **kwargs})
+    except requests.Timeout:
+        st.error("The server is taking too long to respond. Please try again.")
+    except requests.RequestException:
+        st.error("Could not connect to the server. Is the backend running?")
     return None
 
 
-# ══════════════════════════════════════════════════════════════════════════════
-#  PAGE ROUTER
-# ══════════════════════════════════════════════════════════════════════════════
-# If the user is authenticated → show the upload form.
-# Otherwise → show the login/registration form.
+# ── Sign in and sign up ───────────────────────────────────────────────────────
 
-if not st.session_state.get("authenticated", False):
-    show_auth_form()
-else:
+
+def start_session(response: requests.Response) -> None:
+    """Store the token from a successful login or signup and show the upload form."""
+    st.session_state["access_token"] = response.json()["access_token"]
+    st.session_state["authenticated"] = True
+    st.session_state.pop("signup", None)
+    st.rerun()
+
+
+def show_sign_in() -> None:
+    with st.form("login_form"):
+        phone = st.text_input("Phone Number", placeholder="9876543210")
+        password = st.text_input("Password", type="password")
+        submitted = st.form_submit_button("Sign In", type="primary", width="stretch")
+
+    if not submitted:
+        return
+    if not phone or not password:
+        st.error("Please enter both phone number and password.")
+        return
+    response = post("/token", data={"username": phone, "password": password})
+    if response is None:
+        return
+    if response.ok:
+        start_session(response)
+    st.error(error_message(response, "Login failed. Please check your credentials."))
+
+
+def show_sign_up() -> None:
+    """Two steps: request an OTP, then verify it along with the account details."""
+    if "signup" not in st.session_state:
+        with st.form("otp_form"):
+            phone = st.text_input("Phone Number", placeholder="9876543210", key="otp_phone")
+            email = st.text_input("Email", key="otp_email")
+            submitted = st.form_submit_button("Send OTP", type="primary", width="stretch")
+        if not submitted:
+            return
+        if not phone.strip() or not email.strip():
+            st.error("Please enter your phone number and email.")
+            return
+        response = post("/auth/signup/send-otp", json={"phone": phone, "email": email})
+        if response is None:
+            return
+        if response.ok:
+            st.session_state["signup"] = {"phone": phone, "email": email}
+            st.rerun()
+        st.error(error_message(response, "Could not send the OTP. Please try again."))
+        return
+
+    signup = st.session_state["signup"]
+    st.info(f"We sent an OTP to {signup['phone']}.")
+    with st.form("register_form"):
+        otp_code = st.text_input("OTP")
+        name = st.text_input("Full Name")
+        password = st.text_input(
+            "Password",
+            type="password",
+            key="signup_password",
+            help=f"At least {MIN_PASSWORD_LENGTH} characters. Common passwords are rejected.",
+        )
+        consent = st.checkbox(
+            "I agree that my contributions are stored in the Swecha Corpus "
+            "for cultural preservation."
+        )
+        submitted = st.form_submit_button("Create Account", type="primary", width="stretch")
+    if st.button("Use a different number or resend OTP", width="stretch"):
+        del st.session_state["signup"]
+        st.rerun()
+
+    if not submitted:
+        return
+    if not all(value.strip() for value in (otp_code, name, password)):
+        st.error("Please fill out all fields.")
+        return
+    if len(password) < MIN_PASSWORD_LENGTH:
+        st.error(f"The password must be at least {MIN_PASSWORD_LENGTH} characters.")
+        return
+    if not consent:
+        st.error("Please give your consent to create an account.")
+        return
+    response = post(
+        "/auth/signup/verify-otp",
+        json={
+            **signup,
+            "otp_code": otp_code,
+            "name": name,
+            "password": password,
+            "has_given_consent": consent,
+        },
+    )
+    if response is None:
+        return
+    if response.ok:
+        start_session(response)
+    st.error(error_message(response, "Sign up failed. Please try again."))
+
+
+def show_auth_form() -> None:
+    _, col_form, _ = st.columns([1, 2, 1])
+    with col_form:
+        tab_sign_in, tab_sign_up = st.tabs(["Sign In", "Sign Up"])
+        with tab_sign_in:
+            show_sign_in()
+        with tab_sign_up:
+            show_sign_up()
+
+
+# ── Upload ────────────────────────────────────────────────────────────────────
+
+
+def show_uploader() -> None:
+    st.title("Share Your Craft", text_alignment="center")
+
+    try:
+        categories, languages = fetch_categories(), fetch_languages()
+    except requests.RequestException as exc:
+        if exc.response is not None and exc.response.status_code in (401, 403):
+            expire_session()
+        st.error("Categories and languages could not be loaded, so uploads are unavailable.")
+        st.button("Try again")
+        return
+
+    uploaded_file = st.file_uploader(
+        "Image or video",
+        type=["png", "jpg", "jpeg", "mp4", "mov", "avi"],
+        help="PNG, JPG, JPEG, MP4, MOV or AVI, up to 1 GB.",
+    )
+    title = st.text_input(
+        "Title",
+        placeholder="Kondapalli wooden toys",
+        max_chars=TITLE_LENGTH[1],
+        help=f"At least two words and {TITLE_LENGTH[0]} characters.",
+    )
+    description = st.text_area(
+        "Description",
+        max_chars=DESCRIPTION_LENGTH[1],
+        help=f"Tell people about this craft, in at least {DESCRIPTION_LENGTH[0]} characters.",
+    )
+    category = st.selectbox("Category", list(categories), index=None)
+    language = st.selectbox("Language", languages, index=None)
+    rights = st.radio("Who made this?", list(RELEASE_RIGHTS), index=None)
+
+    if not st.button("Publish to Gallery", type="primary", width="stretch"):
+        return
+    if not (uploaded_file and title.strip() and description.strip()):
+        st.warning("Please fill out all fields.")
+        return
+    if not (category and language and rights):
+        st.warning("Please choose a category, a language and who made this.")
+        return
+    if len(title.split()) < 2 or len(title.strip()) < TITLE_LENGTH[0]:
+        st.warning(f"The title needs at least two words and {TITLE_LENGTH[0]} characters.")
+        return
+    if len(description.strip()) < DESCRIPTION_LENGTH[0]:
+        st.warning(f"The description needs at least {DESCRIPTION_LENGTH[0]} characters.")
+        return
+    if uploaded_file.size > MAX_FILE_SIZE_BYTES:
+        st.error("This file is larger than 1 GB. Please upload a smaller file.")
+        return
+
+    publish(
+        uploaded_file,
+        {
+            "title": title,
+            "description": description,
+            "category_id": categories[category],
+            "language": language,
+            "release_rights": RELEASE_RIGHTS[rights],
+        },
+    )
+
+
+def publish(uploaded_file, fields: dict[str, str]) -> None:
+    """Stream the craft to the backend and open the gallery on success."""
+    uploaded_file.seek(0)
+    content_type = uploaded_file.type or "application/octet-stream"
+    body = MultipartEncoder({**fields, "file": (uploaded_file.name, uploaded_file, content_type)})
+    with st.spinner("Publishing your craft..."):
+        response = post(
+            "/crafts",
+            data=body,
+            headers={**auth_headers(), "Content-Type": body.content_type},
+            timeout=UPLOAD_TIMEOUT,
+        )
+    if response is None:
+        return
+    if response.ok:
+        st.switch_page("pages/2_Community_Gallery.py")
+    if response.status_code == 401:
+        expire_session()
+    st.error(error_message(response, "Upload failed. Please try again."))
+
+
+# ── Page ──────────────────────────────────────────────────────────────────────
+
+st.set_page_config(page_title="Craft Connect | Share Your Craft", page_icon="✨", layout="wide")
+display_header()
+if st.session_state.pop("session_expired", False):
+    st.warning("Your session has expired. Please sign in again.")
+if st.session_state.get("authenticated"):
     show_uploader()
+else:
+    show_auth_form()

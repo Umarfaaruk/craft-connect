@@ -1,508 +1,352 @@
 """
-Corpus Service — Backend API Bridge
-====================================
+Client for the Swecha Corpus API (https://api.corpus.swecha.org).
 
-This module acts as the bridge between the Craft Connect FastAPI backend
-and the external **Swecha Corpus API** (https://api.corpus.swecha.org).
-
-It handles:
-    • User authentication (login & registration)
-    • Token-based user identity verification
-    • Fetching public craft records for the gallery
-    • Fetching category metadata
-    • Uploading new crafts (with file attachments)
-
-Environment Variables:
-    SWECHA_API_BASE_URL  — Base URL of the Corpus API (default: https://api.corpus.swecha.org)
-    SWECHA_CATEGORIES_URL — Override URL for the categories endpoint (optional)
-
-Dependencies:
-    httpx               — Async HTTP client for auth / read operations
-    requests            — Sync HTTP client for multipart file uploads
-    requests-toolbelt   — Helper for multipart encoding (available, used if needed)
+All communication with the external API lives here: authentication, categories,
+languages, records and chunked uploads. The API is documented at
+https://api.corpus.swecha.org/docs.
+ Upstream failures are translated into
+``HTTPException`` so the frontend always receives a readable ``detail``.
 """
 
-# ──────────────────────────────────────────────────────────────────────────────
-# Imports
-# ──────────────────────────────────────────────────────────────────────────────
-import os
-import uuid
+import json
 import logging
-from typing import Any, Dict, List, Optional
+import math
+import mimetypes
+import os
+import re
+import uuid
+from typing import Any
 
-import httpx                          # Async HTTP client (auth & reads)
-import requests                       # Sync HTTP client (file uploads)
+import httpx
 from dotenv import load_dotenv
 from fastapi import HTTPException, UploadFile, status
 
-# ──────────────────────────────────────────────────────────────────────────────
-# Configuration
-# ──────────────────────────────────────────────────────────────────────────────
 load_dotenv()
 
-# Logger for this module — all log messages use the module name for filtering
 logger = logging.getLogger(__name__)
-logging.basicConfig(
-    level=logging.INFO,
-    format="%(asctime)s  %(levelname)-8s  %(name)s — %(message)s",
-)
 
-# Swecha Corpus API endpoints
-SWECHA_API_BASE_URL = os.getenv("SWECHA_API_BASE_URL", "https://api.corpus.swecha.org")
+SWECHA_API_BASE_URL = os.getenv("SWECHA_API_BASE_URL", "https://api.corpus.swecha.org").rstrip("/")
+API_V1 = f"{SWECHA_API_BASE_URL}/api/v1"
 
-TOKEN_URL      = f"{SWECHA_API_BASE_URL}/api/v1/auth/login"       # POST — login with phone+password
-REGISTER_URL   = f"{SWECHA_API_BASE_URL}/api/v1/auth/register"    # POST — create new account
-ME_URL         = f"{SWECHA_API_BASE_URL}/api/v1/auth/me"          # GET  — get current user info
-RECORDS_URL    = f"{SWECHA_API_BASE_URL}/api/v1/records/"         # GET  — list all public records
-UPLOAD_URL     = f"{SWECHA_API_BASE_URL}/api/v1/records/upload"   # POST — upload a new record
-CATEGORIES_URL = os.getenv(                                        # GET  — list all categories
-    "SWECHA_CATEGORIES_URL",
-    f"{SWECHA_API_BASE_URL}/api/v1/categories",
-)
+LOGIN_URL = f"{API_V1}/auth/login"
+SEND_OTP_URL = f"{API_V1}/auth/signup/send-otp"
+VERIFY_OTP_URL = f"{API_V1}/auth/signup/verify-otp"
+ME_URL = f"{API_V1}/auth/me"
+RECORDS_URL = f"{API_V1}/records/"
+UPLOAD_CHUNK_URL = f"{API_V1}/records/upload/chunk"
+UPLOAD_URL = f"{API_V1}/records/upload"
+LANGUAGES_URL = f"{API_V1}/languages"
+CATEGORIES_URL = os.getenv("SWECHA_CATEGORIES_URL") or f"{API_V1}/categories/"
 
-# Upload constraints
-MAX_FILE_SIZE_BYTES = 1_073_741_824   # 1 GB
-DEFAULT_TIMEOUT     = 30.0            # seconds — used for all API calls
-UPLOAD_TIMEOUT      = 120             # seconds — longer timeout for file uploads
+MAX_FILE_SIZE_BYTES = 1024**3  # 1 GB
+CHUNK_SIZE_BYTES = 5 * 1024**2  # 5 MB
+DEFAULT_TIMEOUT = 30.0
+UPLOAD_TIMEOUT = 300.0  # per request; the API analyses media before it replies
+
+RELEASE_RIGHTS = {"creator", "others", "downloaded", "NA"}
 
 
-# ══════════════════════════════════════════════════════════════════════════════
-#  AUTHENTICATION
-# ══════════════════════════════════════════════════════════════════════════════
-
-async def register_user(
-    username: str,
-    password: str,
-    email: Optional[str] = None,
-) -> Dict[str, str]:
-    """
-    Register a new user account on the Corpus API.
-
-    The Corpus API expects ``username`` to be a **phone number**.
-    If the API doesn't return a token directly, we automatically
-    attempt a login to obtain one.
-
-    Args:
-        username: Phone number of the new user.
-        password: Account password.
-        email:    Optional email address.
-
-    Returns:
-        dict with ``access_token`` and ``token_type`` keys.
-
-    Raises:
-        HTTPException 400: Invalid input or API rejection.
-        HTTPException 503: Corpus API is unreachable.
-    """
-    # ── Input validation ──
-    if not username or not username.strip():
-        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Username is required")
-    if not password or not password.strip():
-        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Password is required")
-
-    username = username.strip()
-    password = password.strip()
-    logger.info("Registering new user: %s", username)
-
-    # ── Call Corpus API ──
-    async with httpx.AsyncClient(timeout=DEFAULT_TIMEOUT) as client:
-        try:
-            form_data: Dict[str, str] = {"username": username, "password": password}
-            if email and email.strip():
-                form_data["email"] = email.strip()
-
-            response = await client.post(REGISTER_URL, data=form_data)
-            response.raise_for_status()
-            body = response.json()
-
-            # The API may return the token under different keys
-            token = body.get("access_token") or body.get("token")
-            if token:
-                return {
-                    "access_token": token,
-                    "token_type": body.get("token_type", "bearer"),
-                }
-
-            # No token in response → try logging in immediately
-            logger.info("No token in registration response — attempting auto-login")
-            return await login_for_token(username, password)
-
-        except httpx.HTTPStatusError as exc:
-            logger.error("Registration failed (%s): %s", exc.response.status_code, exc.response.text)
-            detail = _extract_error_detail(exc, fallback="Registration failed. Please try again.")
-            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=detail)
-
-        except httpx.RequestError as exc:
-            raise HTTPException(
-                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-                detail=f"Cannot reach Corpus API: {exc}",
-            )
+# ── Authentication ────────────────────────────────────────────────────────────
 
 
-async def login_for_token(username: str, password: str) -> Dict[str, str]:
-    """
-    Authenticate an existing user and retrieve an access token.
-
-    The Corpus API login endpoint expects a JSON body with
-    ``phone`` (not ``username``) and ``password``.
-
-    Args:
-        username: Phone number used during registration.
-        password: Account password.
-
-    Returns:
-        dict with ``access_token`` and ``token_type`` keys.
-
-    Raises:
-        HTTPException 400: Missing credentials.
-        HTTPException 401: Wrong username/password.
-        HTTPException 503: Corpus API is unreachable.
-    """
-    # ── Input validation ──
-    if not username or not username.strip():
-        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Username (phone) is required")
-    if not password or not password.strip():
-        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Password is required")
-
-    username = username.strip()
-    password = password.strip()
-
-    # ── Call Corpus API ──
-    async with httpx.AsyncClient(timeout=DEFAULT_TIMEOUT) as client:
-        try:
-            # NOTE: The Corpus API expects the field name "phone", not "username"
-            payload = {"phone": username, "password": password}
-            response = await client.post(
-                TOKEN_URL,
-                json=payload,
-                headers={"Content-Type": "application/json"},
-            )
-            response.raise_for_status()
-            body = response.json()
-
-            # Normalise different token field names
-            token = body.get("access_token") or body.get("token")
-            if token:
-                return {"access_token": token, "token_type": "bearer"}
-
-            # Unexpected shape — return raw response (caller may handle it)
-            return body
-
-        except httpx.HTTPStatusError as exc:
-            logger.error("Login failed (%s): %s", exc.response.status_code, exc.response.text)
-            detail = _extract_error_detail(exc, fallback="Login failed. Please check your credentials.")
-            raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail=detail)
-
-        except httpx.RequestError as exc:
-            raise HTTPException(
-                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-                detail=f"Cannot reach Corpus API: {exc}",
-            )
-
-
-async def get_user_from_token(token: str) -> Dict[str, Any]:
-    """
-    Retrieve the authenticated user's profile from the Corpus API.
-
-    This is used internally to obtain the ``user_id`` needed when
-    uploading crafts.
-
-    Args:
-        token: Bearer access token obtained during login/registration.
-
-    Returns:
-        dict containing user profile fields (at minimum ``id``).
-
-    Raises:
-        HTTPException 401: Token is missing or invalid.
-        HTTPException 503: Corpus API is unreachable.
-    """
+async def login_for_token(phone: str, password: str) -> dict[str, str]:
+    """Exchange a phone number and password for a bearer token."""
+    _require(password, "Password is required")
+    body = await _request(
+        "POST",
+        LOGIN_URL,
+        json={"phone": normalise_phone(phone), "password": password},
+        fallback="Login failed. Please check your credentials.",
+    )
+    token = _extract_token(body)
     if not token:
-        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Token is required")
-
-    async with httpx.AsyncClient(timeout=DEFAULT_TIMEOUT) as client:
-        try:
-            response = await client.get(ME_URL, headers=_auth_header(token))
-            response.raise_for_status()
-            return response.json()
-
-        except httpx.HTTPStatusError as exc:
-            detail = _extract_error_detail(exc, fallback="Could not validate token")
-            raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail=detail)
-
-        except httpx.RequestError as exc:
-            raise HTTPException(
-                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-                detail=f"Cannot reach Corpus API: {exc}",
-            )
+        raise HTTPException(
+            status.HTTP_502_BAD_GATEWAY, "Corpus API did not return an access token"
+        )
+    return {"access_token": token, "token_type": "bearer"}
 
 
-# ══════════════════════════════════════════════════════════════════════════════
-#  CRAFT RECORDS  (read)
-# ══════════════════════════════════════════════════════════════════════════════
-
-async def get_all_crafts_from_corpus() -> List[Any]:
-    """
-    Fetch every public craft record from the Corpus API.
-
-    The ``/records/`` endpoint may return **403 Forbidden** if it
-    requires authentication, or **404** if the endpoint doesn't exist.
-    In both cases we gracefully return an empty list so the gallery
-    page can display an "empty" message instead of crashing.
-
-    Returns:
-        List of craft record dicts, or an empty list.
-    """
-    async with httpx.AsyncClient(timeout=DEFAULT_TIMEOUT) as client:
-        try:
-            response = await client.get(RECORDS_URL)
-            response.raise_for_status()
-            return response.json()
-
-        except httpx.HTTPStatusError as exc:
-            if exc.response.status_code in (403, 404):
-                logger.warning("Records endpoint returned %s — returning empty list", exc.response.status_code)
-                return []
-            raise HTTPException(
-                status_code=exc.response.status_code,
-                detail=f"Could not fetch crafts: {exc.response.text}",
-            )
-
-        except httpx.RequestError as exc:
-            raise HTTPException(
-                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-                detail=f"Cannot reach Corpus API: {exc}",
-            )
+async def send_signup_otp(phone: str, email: str) -> dict[str, str]:
+    """Ask the Corpus API to text a signup OTP to ``phone``."""
+    await _request(
+        "POST",
+        SEND_OTP_URL,
+        json={"phone": normalise_phone(phone), "email": email.strip()},
+        fallback="Could not send the OTP. Please try again.",
+    )
+    return {"message": "OTP sent"}
 
 
-async def get_categories_from_corpus() -> List[Dict[str, Any]]:
-    """
-    Fetch the list of craft categories from the Corpus API.
+async def verify_signup_otp(
+    *,
+    phone: str,
+    otp_code: str,
+    name: str,
+    email: str,
+    password: str,
+    has_given_consent: bool,
+) -> dict[str, str]:
+    """Complete signup with the OTP, then return a token for the new account."""
+    if not has_given_consent:
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, "Consent is required to create an account")
 
-    The API may return one of several shapes:
-        • A plain list ``[{id, name}, ...]``
-        • An object ``{"results": [...]}`` or ``{"data": [...]}``
-
-    We normalise all of these into a flat list before returning.
-
-    Returns:
-        List of category dicts, each with at least ``id`` and ``name``.
-
-    Raises:
-        HTTPException 502: Response format is unrecognised.
-        HTTPException 503: Corpus API is unreachable.
-    """
-    async with httpx.AsyncClient(timeout=DEFAULT_TIMEOUT) as client:
-        try:
-            response = await client.get(CATEGORIES_URL)
-            response.raise_for_status()
-            data = response.json()
-
-            # Normalise response shape
-            if isinstance(data, list):
-                return data
-            if isinstance(data, dict):
-                for key in ("results", "data"):
-                    if key in data:
-                        return data[key]
-
-            raise HTTPException(
-                status_code=status.HTTP_502_BAD_GATEWAY,
-                detail="Unexpected categories response format from Corpus API",
-            )
-
-        except httpx.HTTPStatusError as exc:
-            raise HTTPException(
-                status_code=exc.response.status_code,
-                detail=f"Failed to fetch categories: {exc.response.text}",
-            )
-
-        except httpx.RequestError as exc:
-            raise HTTPException(
-                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-                detail=f"Cannot reach Corpus API: {exc}",
-            )
+    body = await _request(
+        "POST",
+        VERIFY_OTP_URL,
+        json={
+            "phone": normalise_phone(phone),
+            "otp_code": otp_code.strip(),
+            "name": name.strip(),
+            "email": email.strip(),
+            "password": password,
+            "confirm_password": password,
+            "has_given_consent": True,
+        },
+        fallback="Sign up failed. Please check the OTP and try again.",
+    )
+    token = _extract_token(body)
+    if token:
+        return {"access_token": token, "token_type": "bearer"}
+    return await login_for_token(phone, password)
 
 
-# ══════════════════════════════════════════════════════════════════════════════
-#  CRAFT UPLOAD
-# ══════════════════════════════════════════════════════════════════════════════
+async def get_user_id(token: str) -> str:
+    """Return the ID of the user that ``token`` belongs to."""
+    user = await _request("GET", ME_URL, token=token, fallback="Could not validate your session")
+    user_id = user.get("id") if isinstance(user, dict) else None
+    if not user_id:
+        raise HTTPException(status.HTTP_502_BAD_GATEWAY, "Could not determine user ID for upload")
+    return str(user_id)
 
-async def upload_craft_to_corpus(
+
+# ── Records and categories ────────────────────────────────────────────────────
+
+
+async def get_crafts(
+    token: str | None = None,
+    *,
+    category_id: uuid.UUID | None = None,
+    media_type: str | None = None,
+    skip: int = 0,
+    limit: int = 12,
+) -> list[Any]:
+    """Fetch one page of craft records, optionally filtered."""
+    params = {
+        "category_id": str(category_id) if category_id else None,
+        "media_type": media_type,
+        "skip": skip,
+        "limit": limit,
+    }
+    data = await _request(
+        "GET",
+        RECORDS_URL,
+        token=token,
+        params={key: value for key, value in params.items() if value is not None},
+        fallback="Could not fetch crafts",
+    )
+    return _as_list(data, "crafts")
+
+
+async def get_media_url(token: str, record_id: uuid.UUID) -> dict[str, str]:
+    """Return a temporary URL for a record's file, which is not public."""
+    data = await _request(
+        "GET", f"{RECORDS_URL}{record_id}/record-url", token=token, fallback="Media not available"
+    )
+    url = data.get("record_url") if isinstance(data, dict) else None
+    if not url:
+        raise HTTPException(status.HTTP_502_BAD_GATEWAY, "Media not available")
+    return {"url": url}
+
+
+async def get_languages(token: str | None = None) -> list[Any]:
+    """Fetch the languages a record can be tagged with."""
+    data = await _request("GET", LANGUAGES_URL, token=token, fallback="Could not fetch languages")
+    return _as_list(data, "languages")
+
+
+async def get_categories(token: str | None = None) -> list[Any]:
+    """Fetch the available craft categories."""
+    data = await _request("GET", CATEGORIES_URL, token=token, fallback="Could not fetch categories")
+    return _as_list(data, "categories")
+
+
+# ── Upload ────────────────────────────────────────────────────────────────────
+
+
+async def upload_craft(
+    *,
     token: str,
+    title: str,
     description: str,
     file: UploadFile,
     category_id: str,
     language: str,
     release_rights: str,
-) -> Dict[str, Any]:
+) -> Any:
     """
-    Upload a new craft record (with an attached file) to the Corpus API.
+    Upload a craft: send the file in chunks, then create the record.
 
-    Workflow:
-        1. Validate all required fields.
-        2. Read the file into memory and check size (max 1 GB).
-        3. Resolve the uploader's ``user_id`` from their token.
-        4. Build a multipart form payload with all metadata + file.
-        5. POST to the Corpus ``/records/upload`` endpoint.
-
-    Args:
-        token:          Bearer token of the authenticated uploader.
-        description:    Human-readable description (also used as ``title``).
-        file:           The uploaded file (image or video).
-        category_id:    ID of the craft category.
-        language:       Language code (e.g. ``"telugu"``, ``"NA"``).
-        release_rights: One of ``"creator"``, ``"others"``, ``"downloaded"``, ``"NA"``.
-
-    Returns:
-        The JSON response from the Corpus API on success.
-
-    Raises:
-        HTTPException 400: Missing/invalid input or unreadable file.
-        HTTPException 401: Invalid token.
-        HTTPException 403: Cannot determine user ID.
-        HTTPException 413: File exceeds 1 GB.
-        HTTPException 503: Corpus API is unreachable.
+    The file is read one chunk at a time, so large videos are never held in
+    memory as a whole.
     """
-    # ── 1. Validate inputs ──
-    _require(token, "Token is required", status.HTTP_401_UNAUTHORIZED)
-    _require(file and file.filename, "File is required")
-    _require(description, "Description is required")
-    _require(category_id, "Category ID is required")
-    _require(language, "Language is required")
-    _require(release_rights, "Release rights is required")
-
-    # ── 2. Read file & enforce size limit ──
-    try:
-        file_content = await file.read()
-    except Exception as exc:
+    _require(title.strip(), "Title is required")
+    _require(description.strip(), "Description is required")
+    _require(category_id.strip(), "Category is required")
+    _require(language.strip(), "Language is required")
+    _require(file.filename, "File is required")
+    if release_rights not in RELEASE_RIGHTS:
         raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail=f"Could not read uploaded file: {exc}",
+            status.HTTP_400_BAD_REQUEST,
+            f"release_rights must be one of: {', '.join(sorted(RELEASE_RIGHTS))}",
         )
 
-    file_size_mb = len(file_content) / (1024 * 1024)
-    if len(file_content) > MAX_FILE_SIZE_BYTES:
-        raise HTTPException(
-            status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
-            detail=f"File size ({file_size_mb:.1f} MB) exceeds the 1 GB limit",
-        )
+    size = file.size or 0
+    _require(size, "The uploaded file is empty")
+    if size > MAX_FILE_SIZE_BYTES:
+        raise HTTPException(413, "File exceeds the 1 GB limit")
 
-    logger.info("File accepted: %s (%.1f MB)", file.filename, file_size_mb)
+    user_id = await get_user_id(token)
+    upload_uuid = str(uuid.uuid4())
+    total_chunks = math.ceil(size / CHUNK_SIZE_BYTES)
 
-    # ── 3. Resolve uploader identity ──
-    user_data = await get_user_from_token(token)
-    user_id = user_data.get("id")
-    if not user_id:
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="Could not determine user ID for upload",
-        )
+    async with httpx.AsyncClient(timeout=UPLOAD_TIMEOUT) as client:
+        for index in range(total_chunks):
+            chunk = await file.read(CHUNK_SIZE_BYTES)
+            await _request(
+                "POST",
+                UPLOAD_CHUNK_URL,
+                client=client,
+                token=token,
+                files={"chunk": (file.filename, chunk, "application/octet-stream")},
+                data={
+                    "filename": file.filename,
+                    "chunk_index": str(index),
+                    "total_chunks": str(total_chunks),
+                    "upload_uuid": upload_uuid,
+                },
+                fallback=f"Upload failed at part {index + 1} of {total_chunks}",
+            )
 
-    # ── 4. Build multipart form payload ──
-    content_type = file.content_type or "application/octet-stream"
-
-    form_fields: Dict[str, str] = {
-        "title":          description,                           # Corpus API requires ≥2 meaningful words
-        "description":    description,
-        "user_id":        str(user_id),
-        "category_id":    str(category_id),
-        "language":       language,
-        "release_rights": release_rights,
-        "media_type":     _detect_media_type(content_type),      # "image", "video", "audio", or "text"
-        "upload_uuid":    str(uuid.uuid4()),                     # Unique ID for this upload session
-        "filename":       file.filename,
-        "total_chunks":   "1",                                   # We upload in a single chunk
-    }
-
-    files_payload = {
-        "file": (file.filename, file_content, content_type),
-    }
-
-    logger.info("Uploading craft '%s' → %s", description[:60], UPLOAD_URL)
-
-    # ── 5. POST to Corpus API ──
-    try:
-        response = requests.post(
+        record = await _request(
+            "POST",
             UPLOAD_URL,
-            data=form_fields,
-            files=files_payload,
-            headers=_auth_header(token),
-            timeout=UPLOAD_TIMEOUT,
-        )
-        response.raise_for_status()
-        logger.info("Upload successful — record created")
-        return response.json()
-
-    except requests.exceptions.HTTPError as exc:
-        logger.error("Upload failed (%s): %s", exc.response.status_code, exc.response.text)
-        raise HTTPException(
-            status_code=exc.response.status_code,
-            detail=f"Corpus API upload failed: {exc.response.text}",
-        )
-
-    except requests.exceptions.RequestException as exc:
-        raise HTTPException(
-            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail=f"Cannot reach Corpus API: {exc}",
+            client=client,
+            token=token,
+            data={
+                "title": title.strip(),
+                "description": description.strip(),
+                "user_id": user_id,
+                "category_ids": json.dumps([category_id]),
+                "language": language,
+                "release_rights": release_rights,
+                "media_type": detect_media_type(file.content_type, file.filename),
+                "upload_uuid": upload_uuid,
+                "filename": file.filename,
+                "total_chunks": str(total_chunks),
+            },
+            fallback="Upload failed while saving the craft",
         )
 
-
-# ══════════════════════════════════════════════════════════════════════════════
-#  PRIVATE HELPERS
-# ══════════════════════════════════════════════════════════════════════════════
-
-def _auth_header(token: str) -> Dict[str, str]:
-    """Return an ``Authorization: Bearer <token>`` header dict."""
-    return {"Authorization": f"Bearer {token}"}
+    logger.info("Uploaded craft in %d chunk(s)", total_chunks)
+    return record
 
 
-def _detect_media_type(content_type: str) -> str:
-    """
-    Map a MIME content-type string to a simplified media type label.
-
-    Examples:
-        ``"image/png"``         → ``"image"``
-        ``"video/mp4"``         → ``"video"``
-        ``"audio/mpeg"``        → ``"audio"``
-        ``"application/pdf"``   → ``"image"``   (treated as visual content)
-        ``"text/plain"``        → ``"text"``
-    """
-    if not content_type:
-        return "text"
-    ct = content_type.lower()
-    if "video" in ct:
-        return "video"
-    if "audio" in ct:
-        return "audio"
-    if "image" in ct or "pdf" in ct:
-        return "image"
-    return "text"
+# ── Helpers ───────────────────────────────────────────────────────────────────
 
 
-def _require(
-    value: Any,
-    message: str,
-    status_code: int = status.HTTP_400_BAD_REQUEST,
-) -> None:
-    """Raise ``HTTPException`` if *value* is falsy."""
+def normalise_phone(phone: str) -> str:
+    """Return ``phone`` in ``+<country><number>`` form, assuming India for 10 digits."""
+    cleaned = re.sub(r"[\s\-()]", "", phone or "")
+    if not re.fullmatch(r"\+?\d{10,15}", cleaned):
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, "Enter a valid phone number")
+    if cleaned.startswith("+"):
+        return cleaned
+    if len(cleaned) == 10:
+        return f"+91{cleaned}"
+    if len(cleaned) == 11 and cleaned.startswith("0"):
+        return f"+91{cleaned[1:]}"
+    return f"+{cleaned}"
+
+
+def detect_media_type(content_type: str | None, filename: str | None = None) -> str:
+    """Map a MIME type (or, failing that, a file name) to a Corpus media type."""
+    if not content_type or content_type == "application/octet-stream":
+        content_type = mimetypes.guess_type(filename or "")[0] or ""
+    kind = content_type.lower().split("/")[0]
+    return kind if kind in {"image", "video", "audio", "text"} else "text"
+
+
+def _require(value: Any, message: str) -> None:
     if not value:
-        raise HTTPException(status_code=status_code, detail=message)
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, message)
 
 
-def _extract_error_detail(
-    exc: httpx.HTTPStatusError,
+def _extract_token(body: Any) -> str | None:
+    if not isinstance(body, dict):
+        return None
+    return body.get("access_token") or body.get("token")
+
+
+def _as_list(data: Any, what: str) -> list[Any]:
+    """Accept either a plain list or a list wrapped in ``results`` / ``data``."""
+    if isinstance(data, dict):
+        data = data.get("results", data.get("data"))
+    if isinstance(data, list):
+        return data
+    raise HTTPException(
+        status.HTTP_502_BAD_GATEWAY, f"Unexpected {what} response from the Corpus API"
+    )
+
+
+async def _request(
+    method: str,
+    url: str,
     *,
-    fallback: str = "An error occurred",
-) -> str:
-    """
-    Try to pull a human-readable error message from an HTTP error response.
+    fallback: str,
+    token: str | None = None,
+    client: httpx.AsyncClient | None = None,
+    **kwargs: Any,
+) -> Any:
+    """Call the Corpus API and return its JSON body, or raise ``HTTPException``."""
+    if client is None:
+        async with httpx.AsyncClient(timeout=DEFAULT_TIMEOUT) as new_client:
+            return await _request(
+                method, url, fallback=fallback, token=token, client=new_client, **kwargs
+            )
 
-    Checks for ``detail`` and ``message`` keys in the JSON body, and
-    falls back to the provided *fallback* string if nothing is found.
-    """
+    headers = {"Authorization": f"Bearer {token}"} if token else {}
     try:
-        body = exc.response.json()
-        return body.get("detail") or body.get("message") or fallback
-    except Exception:
+        response = await client.request(
+            method, url, headers=headers, follow_redirects=True, **kwargs
+        )
+    except httpx.RequestError as exc:
+        logger.error("Corpus API unreachable: %s %s (%r)", method, url, exc)
+        raise HTTPException(
+            status.HTTP_503_SERVICE_UNAVAILABLE, "Cannot reach the Corpus API right now"
+        ) from exc
+
+    if response.is_success:
+        try:
+            return response.json()
+        except ValueError:
+            return {}
+
+    logger.error("Corpus API error: %s %s returned %s", method, url, response.status_code)
+    # Client errors are passed on; upstream server errors become a bad gateway.
+    code = response.status_code if 400 <= response.status_code < 500 else 502
+    raise HTTPException(code, _error_detail(response, fallback))
+
+
+def _error_detail(response: httpx.Response, fallback: str) -> str:
+    """Pull a readable message out of an upstream error response."""
+    try:
+        body = response.json()
+    except ValueError:
         return fallback
+    if not isinstance(body, dict):
+        return fallback
+    detail = body.get("detail") or body.get("message")
+    if isinstance(detail, list):  # FastAPI-style validation errors
+        messages = [item.get("msg") for item in detail if isinstance(item, dict)]
+        detail = "; ".join(message for message in messages if message)
+    return detail if isinstance(detail, str) and detail else fallback

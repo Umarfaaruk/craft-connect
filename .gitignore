@@ -27,3 +27,7 @@ Thumbs.db
 
 # Streamlit secrets (contains deployment-specific config)
 frontend/.streamlit/secrets.toml
+
+# Tooling caches
+.pytest_cache/
+.ruff_cache/
