@@ -18,6 +18,7 @@ CRAFT = {
     "title": "Kondapalli toys",
     "description": "Wooden toys",
     "category_id": "c1",
+    "language": "telugu",
     "release_rights": "creator",
 }
 
@@ -78,10 +79,12 @@ def test_signup_verifies_otp_then_logs_in(corpus):
     corpus.routes[("POST", "/auth/signup/verify-otp")] = (200, {"id": "u1"})
     corpus.routes[("POST", "/auth/login")] = (200, {"access_token": "tok"})
 
-    sent = client.post("/auth/signup/send-otp", json={"phone_number": "9876543210"})
+    sent = client.post(
+        "/auth/signup/send-otp", json={"phone": "9876543210", "email": "asha@example.com"}
+    )
     assert sent.status_code == 200
     signup = {
-        "phone_number": "9876543210",
+        "phone": "9876543210",
         "otp_code": "123456",
         "name": "Asha",
         "email": "asha@example.com",
@@ -89,12 +92,20 @@ def test_signup_verifies_otp_then_logs_in(corpus):
         "has_given_consent": True,
     }
     assert client.post("/auth/signup/verify-otp", json=signup).json()["access_token"] == "tok"
-    assert json.loads(corpus.calls[1].content) == {**signup, "phone_number": "+919876543210"}
+    assert json.loads(corpus.calls[0].content) == {
+        "phone": "+919876543210",
+        "email": "asha@example.com",
+    }
+    assert json.loads(corpus.calls[1].content) == {
+        **signup,
+        "phone": "+919876543210",
+        "confirm_password": "password1",
+    }
 
 
 def test_signup_needs_consent(corpus):
     signup = {
-        "phone_number": "9876543210",
+        "phone": "9876543210",
         "otp_code": "1",
         "name": "A",
         "email": "a@example.com",
@@ -110,8 +121,27 @@ def test_crafts_forwards_token_and_keeps_auth_errors(corpus):
     assert client.get("/crafts", headers=AUTH).json() == [{"title": "Pot"}]
     assert corpus.calls[0].headers["authorization"] == "Bearer tok"
 
-    corpus.routes[("GET", "/records/")] = (403, {"detail": "Not authenticated"})
+    corpus.routes[("GET", "/records/")] = (403, {"message": "Not authenticated"})
     assert client.get("/crafts").status_code == 403
+
+
+def test_crafts_forwards_filters(corpus):
+    corpus.routes[("GET", "/records/")] = (200, [])
+    client.get("/crafts", headers=AUTH, params={"media_type": "video", "skip": 12, "limit": 13})
+    assert dict(corpus.calls[0].url.params) == {"media_type": "video", "skip": "12", "limit": "13"}
+
+
+def test_media_url(corpus):
+    record_id = "00000000-0000-0000-0000-000000000001"
+    corpus.routes[("GET", f"/records/{record_id}/record-url")] = (200, {"record_url": "https://x"})
+    response = client.get(f"/crafts/{record_id}/media-url", headers=AUTH)
+    assert response.json() == {"url": "https://x"}
+    assert client.get("/crafts/not-an-id/media-url", headers=AUTH).status_code == 422
+
+
+def test_languages(corpus):
+    corpus.routes[("GET", "/languages")] = (200, [{"name": "telugu", "code": "te"}])
+    assert client.get("/languages", headers=AUTH).json()[0]["name"] == "telugu"
 
 
 @pytest.mark.parametrize("wrap", [lambda x: x, lambda x: {"data": x}, lambda x: {"results": x}])
@@ -138,6 +168,8 @@ def test_upload_sends_chunks_then_creates_record(corpus, monkeypatch):
     record = httpx.QueryParams(corpus.calls[-1].content.decode())
     assert record["total_chunks"] == "3"
     assert record["user_id"] == "u1"
+    assert json.loads(record["category_ids"]) == ["c1"]
+    assert record["language"] == "telugu"
     assert record["media_type"] == "image"
     assert record["upload_uuid"].encode() in chunks[0].content
 
@@ -153,7 +185,7 @@ def test_upload_stops_when_a_chunk_fails(corpus):
 def test_upload_rejects_bad_input(corpus):
     file = {"file": ("a.png", b"x", "image/png")}
     assert client.post("/crafts", data=CRAFT, files=file).status_code == 401
-    bad_rights = {**CRAFT, "release_rights": "others"}
+    bad_rights = {**CRAFT, "release_rights": "stolen"}
     assert client.post("/crafts", headers=AUTH, data=bad_rights, files=file).status_code == 400
     empty = {"file": ("a.png", b"", "image/png")}
     assert client.post("/crafts", headers=AUTH, data=CRAFT, files=empty).status_code == 400

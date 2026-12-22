@@ -12,6 +12,10 @@ SHARE = "pages/1_Share_Craft.py"
 GALLERY = "pages/2_Community_Gallery.py"
 
 
+calls = []
+SIGNED_IN = {"authenticated": True, "access_token": "tok"}
+
+
 class FakeResponse(requests.Response):
     def __init__(self, body, status_code=200):
         super().__init__()
@@ -26,9 +30,14 @@ class FakeResponse(requests.Response):
 def backend(monkeypatch):
     """Serve canned responses by path; an unknown path is a refused connection."""
     st.cache_data.clear()
-    responses = {}
+    calls.clear()
+    responses = {
+        "/categories": FakeResponse([{"id": "c1", "name": "art", "title": "Art"}]),
+        "/languages": FakeResponse([{"name": "telugu", "code": "te"}]),
+    }
 
     def call(url, **kwargs):
+        calls.append((url, kwargs))
         path = url.removeprefix("http://127.0.0.1:8000")
         if path not in responses:
             raise requests.ConnectionError
@@ -66,7 +75,6 @@ def test_sign_out(backend):
 
 def test_sign_in(backend):
     backend["/token"] = FakeResponse({"access_token": "tok"})
-    backend["/categories"] = FakeResponse([{"id": "c1", "name": "Art"}])
     at = open_page(SHARE)
     at.text_input[0].input("9876543210")
     at.text_input[1].input("password1")
@@ -88,6 +96,7 @@ def test_sign_up_moves_to_otp_step(backend):
     backend["/auth/signup/send-otp"] = FakeResponse({"message": "OTP sent"})
     at = open_page(SHARE)
     at.text_input(key="otp_phone").input("9876543210")
+    at.text_input(key="otp_email").input("asha@example.com")
     button(at, "Send OTP").click().run()
     assert button(at, "Create Account")
 
@@ -99,15 +108,28 @@ def test_expired_session_returns_to_sign_in(backend):
     assert button(at, "Sign In")
 
 
-def test_gallery_renders_crafts(backend):
+def test_gallery_pages_through_crafts(backend):
     backend["/crafts"] = FakeResponse(
-        [{"title": f"Craft {n}", "description": "Nice"} for n in range(4)]
+        [{"uid": f"u{n}", "title": f"Craft {n}", "media_type": "image"} for n in range(13)]
     )
-    at = open_page(GALLERY)
+    at = open_page(GALLERY, **SIGNED_IN)
     assert not at.exception
-    assert "**Craft 3**" in [m.value for m in at.markdown]
+    titles = [m.value for m in at.markdown]
+    assert "**Craft 11**" in titles
+    assert "**Craft 12**" not in titles
+
+    calls.clear()
+    button(at, "Next").click().run()
+    skips = [kwargs["params"]["skip"] for url, kwargs in calls if url.endswith("/crafts")]
+    assert skips == [12]
 
 
 def test_gallery_asks_for_sign_in(backend):
-    backend["/crafts"] = FakeResponse({"detail": "Not authenticated"}, 403)
     assert "sign in" in open_page(GALLERY).info[0].value
+
+
+def test_gallery_sends_expired_session_to_sign_in(backend):
+    backend["/crafts"] = FakeResponse({"detail": "expired"}, 401)
+    at = open_page(GALLERY, **SIGNED_IN)
+    assert button(at, "Sign In")
+    assert "authenticated" not in at.session_state

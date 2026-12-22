@@ -4,22 +4,28 @@ import requests
 import streamlit as st
 from requests_toolbelt import MultipartEncoder
 
-from utils import auth_headers, display_header, error_message, get_backend_url, sign_out
+from utils import (
+    auth_headers,
+    display_header,
+    error_message,
+    expire_session,
+    fetch_categories,
+    fetch_languages,
+    get_backend_url,
+)
 
 MAX_FILE_SIZE_BYTES = 1024**3  # 1 GB
 REQUEST_TIMEOUT = 45
 UPLOAD_TIMEOUT = 60 * 60  # the backend forwards large files in many small parts
 MIN_PASSWORD_LENGTH = 8
 
-LANGUAGES = {
-    "Not applicable": "NA",
-    "Telugu": "telugu",
-    "Hindi": "hindi",
-    "English": "english",
-}
+# Limits set by the Corpus API
+TITLE_LENGTH = (8, 200)
+DESCRIPTION_LENGTH = (16, 1000)
+
 RELEASE_RIGHTS = {
     "I made this": "creator",
-    "My family or friend made this, and I have permission": "family_or_friend",
+    "Someone else made this, and I have permission": "others",
     "I downloaded this, or I am not sure": "downloaded",
 }
 
@@ -42,7 +48,7 @@ def start_session(response: requests.Response) -> None:
     """Store the token from a successful login or signup and show the upload form."""
     st.session_state["access_token"] = response.json()["access_token"]
     st.session_state["authenticated"] = True
-    st.session_state.pop("signup_phone", None)
+    st.session_state.pop("signup", None)
     st.rerun()
 
 
@@ -67,35 +73,35 @@ def show_sign_in() -> None:
 
 def show_sign_up() -> None:
     """Two steps: request an OTP, then verify it along with the account details."""
-    if "signup_phone" not in st.session_state:
+    if "signup" not in st.session_state:
         with st.form("otp_form"):
             phone = st.text_input("Phone Number", placeholder="9876543210", key="otp_phone")
+            email = st.text_input("Email", key="otp_email")
             submitted = st.form_submit_button("Send OTP", type="primary", width="stretch")
         if not submitted:
             return
-        if not phone:
-            st.error("Please enter your phone number.")
+        if not phone.strip() or not email.strip():
+            st.error("Please enter your phone number and email.")
             return
-        response = post("/auth/signup/send-otp", json={"phone_number": phone})
+        response = post("/auth/signup/send-otp", json={"phone": phone, "email": email})
         if response is None:
             return
         if response.ok:
-            st.session_state["signup_phone"] = phone
+            st.session_state["signup"] = {"phone": phone, "email": email}
             st.rerun()
         st.error(error_message(response, "Could not send the OTP. Please try again."))
         return
 
-    phone = st.session_state["signup_phone"]
-    st.info(f"We sent an OTP to {phone}.")
+    signup = st.session_state["signup"]
+    st.info(f"We sent an OTP to {signup['phone']}.")
     with st.form("register_form"):
         otp_code = st.text_input("OTP")
         name = st.text_input("Full Name")
-        email = st.text_input("Email")
         password = st.text_input(
             "Password",
             type="password",
             key="signup_password",
-            help=f"At least {MIN_PASSWORD_LENGTH} characters.",
+            help=f"At least {MIN_PASSWORD_LENGTH} characters. Common passwords are rejected.",
         )
         consent = st.checkbox(
             "I agree that my contributions are stored in the Swecha Corpus "
@@ -103,12 +109,12 @@ def show_sign_up() -> None:
         )
         submitted = st.form_submit_button("Create Account", type="primary", width="stretch")
     if st.button("Use a different number or resend OTP", width="stretch"):
-        del st.session_state["signup_phone"]
+        del st.session_state["signup"]
         st.rerun()
 
     if not submitted:
         return
-    if not all(value.strip() for value in (otp_code, name, email, password)):
+    if not all(value.strip() for value in (otp_code, name, password)):
         st.error("Please fill out all fields.")
         return
     if len(password) < MIN_PASSWORD_LENGTH:
@@ -120,10 +126,9 @@ def show_sign_up() -> None:
     response = post(
         "/auth/signup/verify-otp",
         json={
-            "phone_number": phone,
+            **signup,
             "otp_code": otp_code,
             "name": name,
-            "email": email,
             "password": password,
             "has_given_consent": consent,
         },
@@ -148,43 +153,16 @@ def show_auth_form() -> None:
 # ── Upload ────────────────────────────────────────────────────────────────────
 
 
-@st.cache_data(ttl=600, show_spinner=False)
-def fetch_categories(backend_url: str, _headers: dict[str, str]) -> dict[str, str]:
-    """Return ``{category name: category ID}``. Failures raise, so they are not cached."""
-    response = requests.get(f"{backend_url}/categories", headers=_headers, timeout=REQUEST_TIMEOUT)
-    response.raise_for_status()
-    categories = {}
-    for category in response.json():
-        category_id = category.get("id") or category.get("uid")
-        name = category.get("title") or category.get("name")
-        if category_id and name:
-            categories[str(name)] = str(category_id)
-    return categories
-
-
-def expire_session() -> None:
-    """Send the user back to the sign-in form with an explanation."""
-    sign_out()
-    st.session_state["session_expired"] = True
-    st.rerun()
-
-
 def show_uploader() -> None:
     st.title("Share Your Craft", text_alignment="center")
 
     try:
-        categories = fetch_categories(get_backend_url(), auth_headers())
-    except requests.HTTPError as exc:
-        if exc.response.status_code == 401:
+        categories, languages = fetch_categories(), fetch_languages()
+    except requests.RequestException as exc:
+        if exc.response is not None and exc.response.status_code in (401, 403):
             expire_session()
-        categories = {}
-    except requests.RequestException:
-        categories = {}
-    if not categories:
-        st.error("Categories could not be loaded, so uploads are unavailable right now.")
-        if st.button("Try again"):
-            fetch_categories.clear()
-            st.rerun()
+        st.error("Categories and languages could not be loaded, so uploads are unavailable.")
+        st.button("Try again")
         return
 
     uploaded_file = st.file_uploader(
@@ -193,20 +171,33 @@ def show_uploader() -> None:
         help="PNG, JPG, JPEG, MP4, MOV or AVI, up to 1 GB.",
     )
     title = st.text_input(
-        "Title", placeholder="Kondapalli wooden toys", help="Use two or more words."
+        "Title",
+        placeholder="Kondapalli wooden toys",
+        max_chars=TITLE_LENGTH[1],
+        help=f"At least two words and {TITLE_LENGTH[0]} characters.",
     )
-    description = st.text_area("Description", help="Tell people about this craft.")
+    description = st.text_area(
+        "Description",
+        max_chars=DESCRIPTION_LENGTH[1],
+        help=f"Tell people about this craft, in at least {DESCRIPTION_LENGTH[0]} characters.",
+    )
     category = st.selectbox("Category", list(categories), index=None)
-    language = st.selectbox("Language", list(LANGUAGES))
+    language = st.selectbox("Language", languages, index=None)
     rights = st.radio("Who made this?", list(RELEASE_RIGHTS), index=None)
 
     if not st.button("Publish to Gallery", type="primary", width="stretch"):
         return
-    if not (uploaded_file and title.strip() and description.strip() and category and rights):
+    if not (uploaded_file and title.strip() and description.strip()):
         st.warning("Please fill out all fields.")
         return
-    if len(title.split()) < 2:
-        st.warning("Please use at least two words in the title.")
+    if not (category and language and rights):
+        st.warning("Please choose a category, a language and who made this.")
+        return
+    if len(title.split()) < 2 or len(title.strip()) < TITLE_LENGTH[0]:
+        st.warning(f"The title needs at least two words and {TITLE_LENGTH[0]} characters.")
+        return
+    if len(description.strip()) < DESCRIPTION_LENGTH[0]:
+        st.warning(f"The description needs at least {DESCRIPTION_LENGTH[0]} characters.")
         return
     if uploaded_file.size > MAX_FILE_SIZE_BYTES:
         st.error("This file is larger than 1 GB. Please upload a smaller file.")
@@ -218,7 +209,7 @@ def show_uploader() -> None:
             "title": title,
             "description": description,
             "category_id": categories[category],
-            "language": LANGUAGES[language],
+            "language": language,
             "release_rights": RELEASE_RIGHTS[rights],
         },
     )

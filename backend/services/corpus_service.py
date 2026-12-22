@@ -2,10 +2,13 @@
 Client for the Swecha Corpus API (https://api.corpus.swecha.org).
 
 All communication with the external API lives here: authentication, categories,
-records and chunked uploads. Upstream failures are translated into
+languages, records and chunked uploads. The API is documented at
+https://api.corpus.swecha.org/docs.
+ Upstream failures are translated into
 ``HTTPException`` so the frontend always receives a readable ``detail``.
 """
 
+import json
 import logging
 import math
 import mimetypes
@@ -32,14 +35,15 @@ ME_URL = f"{API_V1}/auth/me"
 RECORDS_URL = f"{API_V1}/records/"
 UPLOAD_CHUNK_URL = f"{API_V1}/records/upload/chunk"
 UPLOAD_URL = f"{API_V1}/records/upload"
+LANGUAGES_URL = f"{API_V1}/languages"
 CATEGORIES_URL = os.getenv("SWECHA_CATEGORIES_URL") or f"{API_V1}/categories/"
 
 MAX_FILE_SIZE_BYTES = 1024**3  # 1 GB
 CHUNK_SIZE_BYTES = 5 * 1024**2  # 5 MB
 DEFAULT_TIMEOUT = 30.0
-UPLOAD_TIMEOUT = 120.0  # per chunk
+UPLOAD_TIMEOUT = 300.0  # per request; the API analyses media before it replies
 
-RELEASE_RIGHTS = {"creator", "family_or_friend", "downloaded", "NA"}
+RELEASE_RIGHTS = {"creator", "others", "downloaded", "NA"}
 
 
 # ── Authentication ────────────────────────────────────────────────────────────
@@ -62,12 +66,12 @@ async def login_for_token(phone: str, password: str) -> dict[str, str]:
     return {"access_token": token, "token_type": "bearer"}
 
 
-async def send_signup_otp(phone: str) -> dict[str, str]:
+async def send_signup_otp(phone: str, email: str) -> dict[str, str]:
     """Ask the Corpus API to text a signup OTP to ``phone``."""
     await _request(
         "POST",
         SEND_OTP_URL,
-        json={"phone_number": normalise_phone(phone)},
+        json={"phone": normalise_phone(phone), "email": email.strip()},
         fallback="Could not send the OTP. Please try again.",
     )
     return {"message": "OTP sent"}
@@ -90,11 +94,12 @@ async def verify_signup_otp(
         "POST",
         VERIFY_OTP_URL,
         json={
-            "phone_number": normalise_phone(phone),
+            "phone": normalise_phone(phone),
             "otp_code": otp_code.strip(),
             "name": name.strip(),
             "email": email.strip(),
             "password": password,
+            "confirm_password": password,
             "has_given_consent": True,
         },
         fallback="Sign up failed. Please check the OTP and try again.",
@@ -108,9 +113,7 @@ async def verify_signup_otp(
 async def get_user_id(token: str) -> str:
     """Return the ID of the user that ``token`` belongs to."""
     user = await _request("GET", ME_URL, token=token, fallback="Could not validate your session")
-    user_id = None
-    if isinstance(user, dict):
-        user_id = user.get("id") or user.get("uid") or user.get("user_id")
+    user_id = user.get("id") if isinstance(user, dict) else None
     if not user_id:
         raise HTTPException(status.HTTP_502_BAD_GATEWAY, "Could not determine user ID for upload")
     return str(user_id)
@@ -119,13 +122,49 @@ async def get_user_id(token: str) -> str:
 # ── Records and categories ────────────────────────────────────────────────────
 
 
-async def get_all_crafts_from_corpus(token: str | None = None) -> list[Any]:
-    """Fetch craft records. The Corpus API may require a signed-in user."""
-    data = await _request("GET", RECORDS_URL, token=token, fallback="Could not fetch crafts")
+async def get_crafts(
+    token: str | None = None,
+    *,
+    category_id: uuid.UUID | None = None,
+    media_type: str | None = None,
+    skip: int = 0,
+    limit: int = 12,
+) -> list[Any]:
+    """Fetch one page of craft records, optionally filtered."""
+    params = {
+        "category_id": str(category_id) if category_id else None,
+        "media_type": media_type,
+        "skip": skip,
+        "limit": limit,
+    }
+    data = await _request(
+        "GET",
+        RECORDS_URL,
+        token=token,
+        params={key: value for key, value in params.items() if value is not None},
+        fallback="Could not fetch crafts",
+    )
     return _as_list(data, "crafts")
 
 
-async def get_categories_from_corpus(token: str | None = None) -> list[Any]:
+async def get_media_url(token: str, record_id: uuid.UUID) -> dict[str, str]:
+    """Return a temporary URL for a record's file, which is not public."""
+    data = await _request(
+        "GET", f"{RECORDS_URL}{record_id}/record-url", token=token, fallback="Media not available"
+    )
+    url = data.get("record_url") if isinstance(data, dict) else None
+    if not url:
+        raise HTTPException(status.HTTP_502_BAD_GATEWAY, "Media not available")
+    return {"url": url}
+
+
+async def get_languages(token: str | None = None) -> list[Any]:
+    """Fetch the languages a record can be tagged with."""
+    data = await _request("GET", LANGUAGES_URL, token=token, fallback="Could not fetch languages")
+    return _as_list(data, "languages")
+
+
+async def get_categories(token: str | None = None) -> list[Any]:
     """Fetch the available craft categories."""
     data = await _request("GET", CATEGORIES_URL, token=token, fallback="Could not fetch categories")
     return _as_list(data, "categories")
@@ -134,7 +173,7 @@ async def get_categories_from_corpus(token: str | None = None) -> list[Any]:
 # ── Upload ────────────────────────────────────────────────────────────────────
 
 
-async def upload_craft_to_corpus(
+async def upload_craft(
     *,
     token: str,
     title: str,
@@ -153,6 +192,7 @@ async def upload_craft_to_corpus(
     _require(title.strip(), "Title is required")
     _require(description.strip(), "Description is required")
     _require(category_id.strip(), "Category is required")
+    _require(language.strip(), "Language is required")
     _require(file.filename, "File is required")
     if release_rights not in RELEASE_RIGHTS:
         raise HTTPException(
@@ -196,7 +236,7 @@ async def upload_craft_to_corpus(
                 "title": title.strip(),
                 "description": description.strip(),
                 "user_id": user_id,
-                "category_id": category_id,
+                "category_ids": json.dumps([category_id]),
                 "language": language,
                 "release_rights": release_rights,
                 "media_type": detect_media_type(file.content_type, file.filename),

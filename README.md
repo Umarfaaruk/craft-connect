@@ -9,7 +9,7 @@ Craft Connect is a web app for documenting traditional crafts. People sign up wi
 - Sign up with a phone OTP, sign in with phone number and password
 - Upload images and videos up to 1 GB, sent in small parts
 - Choose a category, language and usage rights for each craft
-- Browse the community gallery in a three-column grid
+- Browse photos and videos in the community gallery, filtered by category (sign-in required)
 
 ## How it works
 
@@ -92,8 +92,12 @@ The two parts are deployed separately:
 | `POST` | `/auth/signup/send-otp` | Send a signup OTP |
 | `POST` | `/auth/signup/verify-otp` | Verify the OTP and create the account |
 | `GET` | `/categories` | List categories |
-| `GET` | `/crafts` | List crafts |
-| `POST` | `/crafts` | Upload a craft (sign-in required) |
+| `GET` | `/languages` | List languages |
+| `GET` | `/crafts` | List crafts, with filters and paging |
+| `GET` | `/crafts/{id}/media-url` | Get a temporary link to the image or video |
+| `POST` | `/crafts` | Upload a craft |
+
+Everything except `/health` and the sign-in and sign-up routes needs a bearer token. The Corpus API has its own docs at [api.corpus.swecha.org/docs](https://api.corpus.swecha.org/docs).
 
 ## Development
 

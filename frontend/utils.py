@@ -38,6 +38,35 @@ def sign_out() -> None:
     st.session_state.clear()
 
 
+@st.cache_data(ttl=600, show_spinner=False)
+def _fetch_list(backend_url: str, path: str, token: str) -> list[dict]:
+    """Fetch a reference list. Failures raise, so they are never cached."""
+    response = requests.get(
+        f"{backend_url}{path}", headers={"Authorization": f"Bearer {token}"}, timeout=45
+    )
+    response.raise_for_status()
+    return response.json()
+
+
+def fetch_categories() -> dict[str, str]:
+    """Return ``{category title: category ID}``."""
+    items = _fetch_list(get_backend_url(), "/categories", st.session_state["access_token"])
+    return {item.get("title") or item["name"]: item["id"] for item in items}
+
+
+def fetch_languages() -> list[str]:
+    """Return the names of the languages a craft can be tagged with."""
+    items = _fetch_list(get_backend_url(), "/languages", st.session_state["access_token"])
+    return [item["name"] for item in items]
+
+
+def expire_session() -> None:
+    """Send the user back to the sign-in form with an explanation."""
+    sign_out()
+    st.session_state["session_expired"] = True
+    st.switch_page("pages/1_Share_Craft.py")
+
+
 def display_header() -> None:
     """Render the app name and, for signed-in users, a sign-out button."""
     col_brand, col_user = st.columns([4, 1], vertical_alignment="center")
